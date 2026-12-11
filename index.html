@@ -332,6 +332,23 @@ async function loadPlaylist(id){
 let songs = [], idx = 0, stufe = 0, scoreA = 0, scoreB = 0, primed = false, stopTimer = null, barAnim = null, busy = false;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/* ---- Wächter: stoppt den Song zuverlässig ----
+   erlaubtBis = 0  -> nichts darf laufen
+   erlaubtBis = x  -> laufen bis Position x ms
+   erlaubtBis = Infinity -> frei (nach dem Auflösen)            */
+let erlaubtBis = 0, stopLaeuft = false;
+async function hartStopp(){
+  if (stopLaeuft) return; stopLaeuft = true;
+  try { await player.pause(); } catch(e){}
+  try { await api(`/me/player/pause?device_id=${deviceId}`, { method:"PUT" }); } catch(e){}
+  stopLaeuft = false;
+}
+setInterval(async () => {
+  if (!player || erlaubtBis === Infinity) return;
+  let st = null; try { st = await player.getCurrentState(); } catch(e){}
+  if (st && !st.paused && st.position > erlaubtBis + 150) hartStopp();
+}, 80);
+
 $("btnStart").onclick = async () => {
   $("setupErr").textContent = "";
   const id = playlistId($("playlist").value.trim());
@@ -365,7 +382,7 @@ function renderStufe(){
 function setStatus(m){ $("status").textContent = m || ""; }
 
 async function newSong(){
-  clearTimeout(stopTimer); stufe = 0; primed = false;
+  clearTimeout(stopTimer); stufe = 0; primed = false; erlaubtBis = 0;
   $("ratePhase").classList.remove("hidden"); $("revealPhase").classList.add("hidden");
   $("bar").style.width = "0";
   renderScore(); renderStufe();
@@ -375,12 +392,19 @@ async function newSong(){
 // Song stumm vorladen, damit das Snippet sofort und genau startet
 async function prime(){
   busy = true; $("btnPlay").disabled = true; setStatus("Song wird vorbereitet …");
+  erlaubtBis = 0;
   try {
     await player.setVolume(0);
     await api(`/me/player/play?device_id=${deviceId}`, { method:"PUT", body:JSON.stringify({ uris:[songs[idx].uri], position_ms:0 }) });
-    // warten, bis der Player wirklich spielt
-    for (let i = 0; i < 40; i++) { const st = await player.getCurrentState(); if (st && !st.paused && st.track_window.current_track) break; await sleep(100); }
-    await player.pause(); await player.seek(0); await sleep(150);
+    // warten, bis der Player den Song wirklich geladen hat
+    for (let i = 0; i < 40; i++) {
+      const st = await player.getCurrentState();
+      if (st && st.track_window.current_track && st.track_window.current_track.uri === songs[idx].uri) break;
+      await sleep(100);
+    }
+    await hartStopp(); await player.seek(0); await sleep(300);
+    // sicherstellen, dass wirklich Ruhe ist
+    for (let i = 0; i < 10; i++) { const st = await player.getCurrentState(); if (!st || st.paused) break; await hartStopp(); await sleep(150); }
     await player.setVolume(0.8);
     primed = true; setStatus("");
   } catch(e) {
@@ -395,13 +419,14 @@ async function playSnippet(){
   busy = true; clearTimeout(stopTimer);
   const ms = STUFEN[stufe] * 1000;
   try {
+    erlaubtBis = 0;
     await player.pause(); await player.seek(0);
+    erlaubtBis = ms;
     await player.resume();
     // Timer erst starten, wenn der Player wirklich läuft
-    const t0 = performance.now();
     for (let i = 0; i < 20; i++) { const st = await player.getCurrentState(); if (st && !st.paused) break; await sleep(25); }
     animBar(ms);
-    stopTimer = setTimeout(async () => { await player.pause(); await player.seek(0); busy = false; }, ms);
+    stopTimer = setTimeout(async () => { erlaubtBis = 0; await hartStopp(); await player.seek(0); busy = false; }, ms);
   } catch(e) { setStatus("Wiedergabe-Fehler: " + e.message); busy = false; }
 }
 function animBar(ms){
@@ -411,8 +436,8 @@ function animBar(ms){
 }
 function longer(){ if (stufe < STUFEN.length - 1) { stufe++; renderStufe(); $("bar").style.width = "0"; } }
 async function reveal(){
-  clearTimeout(stopTimer); busy = false;
-  try { await player.pause(); } catch(e){}
+  clearTimeout(stopTimer); busy = false; erlaubtBis = 0;
+  await hartStopp();
   const s = songs[idx];
   $("title").textContent = s.title; $("artist").textContent = s.artist;
   $("cover").src = s.cover; $("cover").style.display = s.cover ? "" : "none";
@@ -428,7 +453,7 @@ function award(team){
   newSong();
 }
 function endGame(){
-  clearTimeout(stopTimer); try { player.pause(); } catch(e){}
+  clearTimeout(stopTimer); erlaubtBis = 0; hartStopp();
   const a = $("nameA").textContent, b = $("nameB").textContent;
   $("sieger").textContent = scoreA === scoreB ? "Unentschieden! 🤝" : "🏆 " + (scoreA > scoreB ? a : b) + " gewinnt!";
   $("endstand").textContent = `${a}: ${scoreA}  ·  ${b}: ${scoreB}`;
@@ -441,8 +466,8 @@ $("btnReveal").onclick = reveal;
 $("winA").onclick = () => award("A");
 $("winB").onclick = () => award("B");
 $("winNone").onclick = () => award(null);
-$("btnPlayFull").onclick = () => player.resume();
-$("btnStop").onclick = () => player.pause();
+$("btnPlayFull").onclick = () => { erlaubtBis = Infinity; player.resume(); };
+$("btnStop").onclick = () => { erlaubtBis = 0; hartStopp(); };
 $("btnEnd").onclick = () => { if (confirmEnd()) endGame(); };
 function confirmEnd(){ return $("btnEnd").dataset.armed === "1" ? true : ($("btnEnd").dataset.armed = "1", $("btnEnd").textContent = "Wirklich beenden?", setTimeout(() => { $("btnEnd").dataset.armed = ""; $("btnEnd").textContent = "Spiel beenden"; }, 3000), false); }
 $("btnAgain").onclick = () => { $("ende").classList.add("hidden"); $("setup").classList.remove("hidden"); updateLoginState(); };
